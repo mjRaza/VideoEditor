@@ -1,0 +1,35 @@
+{
+  "ffmpegPath": "",
+  "ffprobePath": "",
+  "inputDir": "C:\\Users\\Jaffar\\Desktop\\movie\\code\\local-interval-video-cutter\\server\\input-videos",
+  "outputDir": "C:\\Users\\Jaffar\\Desktop\\movie\\code\\local-interval-video-cutter\\server\\output-videos",
+  "tempDir": "C:\\Users\\Jaffar\\Desktop\\movie\\code\\local-interval-video-cutter\\server\\temp",
+  "logsDir": "C:\\Users\\Jaffar\\Desktop\\movie\\code\\local-interval-video-cutter\\server\\logs",
+  "defaultQualityPreset": "high",
+  "keepTempFiles": false,
+  "lastJobConfig": {
+    "keepDuration": 3,
+    "removeDuration": 3,
+    "patternMode": "remove-first",
+    "startOffset": 0,
+    "maxDuration": 1200,
+    "outputFilename": "222.mp4",
+    "overwrite": true,
+    "outputMode": "both",
+    "format": "mp4",
+    "quality": {
+      "preset": "high",
+      "crf": 18
+    },
+    "transforms": {
+      "enabled": true,
+      "target": "alternate",
+      "customNth": 4,
+      "reversePlayback": "off",
+      "rotate": "none",
+      "flip": "horizontal",
+      "muteAudioOnTransformedSegments": false
+    },
+    "filename": "The Villager of Level 999 S01E01 How the World Works 1080p CR WEB-DL DDP2 0 H 264-Kitsune.mkv"
+  }
+}

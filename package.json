@@ -1,0 +1,16 @@
+{
+  "name": "local-interval-video-cutter",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Local desktop-style web app for interval-based video cutting and transformation.",
+  "scripts": {
+    "install:all": "npm install --prefix server && npm install --prefix client",
+    "dev": "concurrently \"npm run dev --prefix server\" \"npm run dev --prefix client\"",
+    "dev:server": "npm run dev --prefix server",
+    "dev:client": "npm run dev --prefix client",
+    "build": "npm run build --prefix client"
+  },
+  "devDependencies": {
+    "concurrently": "^9.0.1"
+  }
+}
