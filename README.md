@@ -13,6 +13,9 @@ The app is fully filesystem-based. It does not use a database by default.
 - Uses a fast FFmpeg filter mode when no transforms are needed
 - Uses a segment-based FFmpeg workflow when transforms are enabled
 - Applies transforms only to kept segments
+- Adds a reusable timeline visualizer with kept, removed, transformed, protected, manual-remove, and scene-marker overlays
+- Supports fixed interval, scene-aware interval, and scene-only cutting modes
+- Runs local scene detection with FFmpeg and caches results as JSON
 - Tracks job progress, stages, elapsed time, and ETA
 - Streams input and output videos in the browser for preview
 - Stores settings and last-used options in `server/config/settings.json`
@@ -92,6 +95,14 @@ Used when kept-segment transformations are enabled.
 - Extracts each kept segment as a temp file
 - Applies reverse, rotate, flip, and mute rules only to targeted kept segments
 - Concatenates compatible temp segments into one final output video
+
+### Scene Detection
+
+- Uses local FFmpeg-based scene detection to find visual shot changes
+- Saves scene detection cache files to `server/config/scene-cache/`
+- Can show scene markers on the timeline without changing the cut plan
+- Can enhance interval cutting by snapping nearby boundaries to detected scene changes
+- Can drive scene-only cutting, such as keeping alternate scenes
 
 ## Install FFmpeg
 
@@ -246,10 +257,12 @@ Start offset: 0
 
 8. Choose an output filename such as `example_processed.mp4`.
 9. Optional: open `Transform Pattern` and enable rotation, flipping, reverse playback, or audio muting for targeted kept segments.
-10. Open `Preview & Export` and click `Generate Video`.
-11. Watch progress update live.
-12. Preview the final output in the browser.
-13. Download the output or open the output folder.
+10. Optional: open `Scene Detection`, analyze the video, and load scene markers into the timeline.
+11. Optional: switch `Cutting mode` to `Scene-aware interval` or `Scene-only`.
+12. Open `Preview & Export` and click `Generate Video`.
+13. Watch progress update live.
+14. Preview the final output in the browser.
+15. Download the output or open the output folder.
 
 ## API Overview
 
@@ -269,6 +282,13 @@ Main backend routes:
 - `POST /api/settings/test-ffmpeg`
 - `POST /api/temp/clean`
 - `POST /api/outputs/open-folder`
+- `POST /api/scene-detection/analyze`
+- `GET /api/scene-detection/:jobId`
+- `POST /api/scene-detection/:jobId/cancel`
+- `GET /api/scene-detection/cache/:filename`
+- `POST /api/scene-detection/cache/:filename/action`
+- `DELETE /api/scene-detection/cache/:filename`
+- `GET /api/scene-detection/thumbnails/:filename/:thumbName`
 
 ## Key Features
 
@@ -276,14 +296,58 @@ Main backend routes:
 
 - Keep/remove durations support integers and decimals
 - `keep-first` and `remove-first` patterns
+- Cutting modes:
+  - Fixed interval
+  - Scene-aware interval
+  - Scene-only
 - Optional start offset
 - Optional max duration
 - Overwrite protection
+- Output modes:
+  - One complete video
+  - Separate kept segments only
+  - Both complete video and separate kept segments
 - Quality presets:
   - High
   - Medium
   - Low
   - Custom CRF
+
+### Timeline Visualizer
+
+- SVG-based reusable timeline component
+- Kept, removed, transformed, protected, and manual-remove overlays
+- Scene change markers
+- Hover details with start, end, duration, action, transform, and source
+- Click-to-seek back to the original preview position
+- Playhead sync from the original preview player
+- Zoom in, zoom out, and reset zoom
+- Segment table and timeline selection sync
+
+### Scene Detection
+
+- FFmpeg-based scene detection engine
+- Sensitivity presets:
+  - High sensitivity: threshold `8`
+  - Balanced: threshold `10`
+  - Low sensitivity: threshold `14`
+  - Custom
+- Cache-backed results with scene markers, scene list, and optional thumbnails
+- Scene actions:
+  - Protect scene
+  - Remove scene
+  - Mark scene as important
+- Scene cache files are stored in:
+
+```txt
+server/config/scene-cache/
+```
+
+- Scene thumbnails are stored in:
+
+```txt
+server/config/scene-cache/thumbnails/
+```
 
 ### Transform Pattern
 
@@ -337,6 +401,36 @@ server/config/settings.json
 This file also stores the last-used cutter and transform options so the app can restore them on the next run.
 
 ## Troubleshooting
+
+### No scenes detected
+
+Try:
+
+- lowering the threshold
+- using the `High sensitivity` preset
+- reducing the minimum scene length
+
+If the content is visually very static, scene detection may legitimately find few or no cuts.
+
+### Too many scenes detected
+
+Try:
+
+- increasing the threshold
+- using the `Low sensitivity` preset
+- increasing the minimum scene length
+
+### Scene-aware or scene-only generation fails
+
+Run scene detection first so the app has a valid cached scene result for the selected video.
+
+### Clear scene cache
+
+Use the `Clear cached result` button in the `Scene Detection` tab, or delete the JSON file from:
+
+```txt
+server/config/scene-cache/
+```
 
 ### FFmpeg not found
 

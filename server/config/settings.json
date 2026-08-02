@@ -12,8 +12,8 @@
     "removeDuration": 3,
     "patternMode": "remove-first",
     "startOffset": 0,
-    "maxDuration": 1200,
-    "outputFilename": "222.mp4",
+    "maxDuration": null,
+    "outputFilename": "part1.mp4",
     "overwrite": true,
     "outputMode": "both",
     "format": "mp4",
@@ -22,7 +22,7 @@
       "crf": 18
     },
     "transforms": {
-      "enabled": true,
+      "enabled": false,
       "target": "alternate",
       "customNth": 4,
       "reversePlayback": "off",
@@ -30,6 +30,26 @@
       "flip": "horizontal",
       "muteAudioOnTransformedSegments": false
     },
-    "filename": "The Villager of Level 999 S01E01 How the World Works 1080p CR WEB-DL DDP2 0 H 264-Kitsune.mkv"
+    "filename": "The_Villager_of_LV999_Episode_3_1783527701.mp4",
+    "cuttingMode": "scene-aware-interval",
+    "sceneAwareOptions": {
+      "snapToSceneChanges": true,
+      "snapToleranceSeconds": 1,
+      "minimumKeptSegmentDuration": 1,
+      "minimumRemovedSegmentDuration": 1,
+      "preferLongerKeptSegments": true,
+      "avoidTinySegments": true
+    },
+    "sceneOnlyOptions": {
+      "strategy": "keep-alternate",
+      "seconds": 3,
+      "durationThreshold": 3
+    },
+    "sceneDetection": {
+      "engine": "ffmpeg-scdet",
+      "threshold": 10,
+      "minSceneLength": 1.5,
+      "sceneChangesCount": 331
+    }
   }
 }

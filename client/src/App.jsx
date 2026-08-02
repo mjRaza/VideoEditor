@@ -2,34 +2,44 @@ import { useEffect, useMemo, useState } from "react";
 
 import {
   cancelJob,
+  cancelSceneJob,
   cleanTemp,
+  clearSceneCache,
   createJob,
   deleteOutput,
   getJob,
   getOutputs,
+  getSceneCache,
+  getSceneJob,
   getSettings,
   getVideoMetadata,
   getVideos,
   openOutputFolder,
   saveSettings,
-  testFfmpeg
+  startSceneAnalysis,
+  testFfmpeg,
+  updateSceneAction
 } from "./api";
 import IntervalCutterTab from "./components/IntervalCutterTab";
 import Layout from "./components/Layout";
 import PreviewExportTab from "./components/PreviewExportTab";
+import SceneDetectionTab from "./components/SceneDetectionTab";
 import SettingsTab from "./components/SettingsTab";
 import TransformTab from "./components/TransformTab";
 import VideoSelector from "./components/VideoSelector";
+import { buildPlanSummary } from "./planUtils";
 
 const TABS = [
   { id: "video", label: "Video Selection", step: "01" },
   { id: "cutter", label: "Interval Cutter", step: "02" },
   { id: "transform", label: "Transform Pattern", step: "03" },
-  { id: "preview", label: "Preview & Export", step: "04" },
-  { id: "settings", label: "Settings", step: "05" }
+  { id: "scene", label: "Scene Detection", step: "04" },
+  { id: "preview", label: "Preview & Export", step: "05" },
+  { id: "settings", label: "Settings", step: "06" }
 ];
 
 const DEFAULT_FORM = {
+  cuttingMode: "fixed-interval",
   keepDuration: "3",
   removeDuration: "3",
   patternMode: "keep-first",
@@ -40,7 +50,14 @@ const DEFAULT_FORM = {
   outputMode: "combined",
   format: "mp4",
   qualityPreset: "high",
-  customCrf: "18"
+  customCrf: "18",
+  snapToSceneChanges: true,
+  snapToleranceSeconds: "1",
+  minimumKeptSegmentDuration: "1",
+  minimumRemovedSegmentDuration: "1",
+  sceneOnlyStrategy: "keep-alternate",
+  sceneOnlySeconds: "3",
+  sceneOnlyDurationThreshold: "3"
 };
 
 const DEFAULT_TRANSFORMS = {
@@ -53,98 +70,22 @@ const DEFAULT_TRANSFORMS = {
   muteAudioOnTransformedSegments: false
 };
 
+const DEFAULT_SCENE_SETTINGS = {
+  engine: "ffmpeg-scdet",
+  sensitivityPreset: "balanced",
+  threshold: "10",
+  minSceneLength: "1.5",
+  startOffset: "0",
+  maxDuration: "",
+  saveThumbnails: true
+};
+
 function toNumber(value) {
   if (value === "" || value === null || value === undefined) {
     return null;
   }
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : null;
-}
-
-function shouldTransformSegment(keptIndex, transforms) {
-  if (!transforms.enabled || transforms.target === "none") {
-    return false;
-  }
-
-  if (
-    transforms.reversePlayback === "off" &&
-    transforms.rotate === "none" &&
-    transforms.flip === "none" &&
-    !transforms.muteAudioOnTransformedSegments
-  ) {
-    return false;
-  }
-
-  switch (transforms.target) {
-    case "every":
-      return true;
-    case "alternate":
-      return keptIndex % 2 === 1;
-    case "every-2nd":
-      return (keptIndex + 1) % 2 === 0;
-    case "every-3rd":
-      return (keptIndex + 1) % 3 === 0;
-    case "custom": {
-      const nth = Math.max(1, toNumber(transforms.customNth) || 1);
-      return (keptIndex + 1) % nth === 0;
-    }
-    default:
-      return false;
-  }
-}
-
-function buildPlanSummary(metadata, form, transforms) {
-  if (!metadata) {
-    return {
-      plan: [],
-      estimatedOutputDuration: 0
-    };
-  }
-
-  const keepDuration = toNumber(form.keepDuration);
-  const removeDuration = toNumber(form.removeDuration);
-  const startOffset = Math.max(0, toNumber(form.startOffset) || 0);
-  const maxDuration = toNumber(form.maxDuration);
-
-  if (!(keepDuration > 0) || !(removeDuration > 0) || startOffset >= metadata.duration) {
-    return {
-      plan: [],
-      estimatedOutputDuration: 0
-    };
-  }
-
-  const available = Math.max(0, metadata.duration - startOffset);
-  const processDuration = maxDuration ? Math.min(maxDuration, available) : available;
-  const cycle = keepDuration + removeDuration;
-  const plan = [];
-
-  let cursor = 0;
-  let keptIndex = 0;
-
-  while (cursor < processDuration - 0.0001) {
-    const keepStart = form.patternMode === "remove-first" ? cursor + removeDuration : cursor;
-    const keepEnd = Math.min(processDuration, keepStart + keepDuration);
-
-    if (keepStart < processDuration && keepEnd - keepStart > 0.0001) {
-      plan.push({
-        index: plan.length,
-        start: Number((startOffset + keepStart).toFixed(3)),
-        duration: Number((keepEnd - keepStart).toFixed(3)),
-        transformed: shouldTransformSegment(keptIndex, transforms),
-        treatmentLabel: shouldTransformSegment(keptIndex, transforms)
-          ? buildTransformLabel(transforms)
-          : "Normal"
-      });
-      keptIndex += 1;
-    }
-
-    cursor += cycle;
-  }
-
-  return {
-    plan,
-    estimatedOutputDuration: plan.reduce((sum, segment) => sum + segment.duration, 0)
-  };
 }
 
 function validateForm(form) {
@@ -154,12 +95,14 @@ function validateForm(form) {
   const startOffset = toNumber(form.startOffset);
   const maxDuration = toNumber(form.maxDuration);
 
-  if (!(keepDuration > 0)) {
-    errors.keepDuration = "Keep duration must be greater than 0.";
-  }
+  if (form.cuttingMode !== "scene-only") {
+    if (!(keepDuration > 0)) {
+      errors.keepDuration = "Keep duration must be greater than 0.";
+    }
 
-  if (!(removeDuration > 0)) {
-    errors.removeDuration = "Remove duration must be greater than 0.";
+    if (!(removeDuration > 0)) {
+      errors.removeDuration = "Remove duration must be greater than 0.";
+    }
   }
 
   if (startOffset !== null && startOffset < 0) {
@@ -177,38 +120,17 @@ function validateForm(form) {
   return errors;
 }
 
-function buildTransformLabel(transforms) {
-  const labels = [];
-
-  if (transforms.flip !== "none") {
-    labels.push(transforms.flip === "horizontal" ? "Horizontal flip" : "Vertical flip");
+function applySensitivityPreset(preset) {
+  switch (preset) {
+    case "high":
+      return "8";
+    case "low":
+      return "14";
+    case "balanced":
+      return "10";
+    default:
+      return null;
   }
-
-  if (transforms.rotate !== "none") {
-    labels.push(
-      transforms.rotate === "180"
-        ? "Rotate 180"
-        : transforms.rotate === "90cw"
-          ? "Rotate 90 clockwise"
-          : "Rotate 90 counterclockwise"
-    );
-  }
-
-  if (transforms.reversePlayback !== "off") {
-    labels.push(
-      transforms.reversePlayback === "video-only"
-        ? "Reverse video"
-        : transforms.reversePlayback === "video-audio"
-          ? "Reverse video + audio"
-          : "Reverse video + mute audio"
-    );
-  }
-
-  if (transforms.muteAudioOnTransformedSegments) {
-    labels.push("Mute transformed audio");
-  }
-
-  return labels.length ? labels.join(" + ") : "Transformed";
 }
 
 function buildTransformExplanation(transforms) {
@@ -217,41 +139,43 @@ function buildTransformExplanation(transforms) {
   }
 
   const pieces = [];
-
-  if (transforms.rotate !== "none") {
-    pieces.push(`rotate ${transforms.target === "alternate" ? "alternate kept segments" : "targeted kept segments"} ${transforms.rotate === "180" ? "180 degrees" : transforms.rotate === "90cw" ? "90 degrees clockwise" : "90 degrees counterclockwise"}`);
-  }
-
   if (transforms.flip !== "none") {
-    pieces.push(`${transforms.flip} flip on targeted kept segments`);
+    pieces.push(transforms.flip === "horizontal" ? "horizontal flip" : "vertical flip");
   }
-
+  if (transforms.rotate !== "none") {
+    pieces.push(
+      transforms.rotate === "180"
+        ? "rotate 180 degrees"
+        : transforms.rotate === "90cw"
+          ? "rotate 90 degrees clockwise"
+          : "rotate 90 degrees counterclockwise"
+    );
+  }
   if (transforms.reversePlayback !== "off") {
     pieces.push(
       transforms.reversePlayback === "video-only"
-        ? "reverse video on targeted kept segments"
+        ? "reverse video"
         : transforms.reversePlayback === "video-audio"
-          ? "reverse video and audio on targeted kept segments"
-          : "reverse video and mute audio on targeted kept segments"
+          ? "reverse video and audio"
+          : "reverse video and mute audio"
     );
   }
-
   if (transforms.muteAudioOnTransformedSegments) {
-    pieces.push("mute transformed segment audio");
+    pieces.push("mute transformed audio");
   }
 
-  const targetText =
+  const target =
     transforms.target === "every"
       ? "every kept segment"
       : transforms.target === "alternate"
-        ? "alternate kept segments, so kept #1 stays normal, kept #2 is transformed, kept #3 stays normal, kept #4 is transformed"
+        ? "alternate kept segments, so kept #1 stays normal and kept #2 gets the transform"
         : transforms.target === "every-2nd"
           ? "every 2nd kept segment"
           : transforms.target === "every-3rd"
             ? "every 3rd kept segment"
             : `every ${transforms.customNth || 1}th kept segment`;
 
-  return `Transform target: ${targetText}. ${pieces.length ? pieces.join(", ") + "." : "No visible transform is selected yet."}`;
+  return `Transform target: ${target}. ${pieces.length ? pieces.join(", ") + "." : "No visible transform is selected yet."}`;
 }
 
 function App() {
@@ -272,17 +196,24 @@ function App() {
   });
   const [form, setForm] = useState(DEFAULT_FORM);
   const [transforms, setTransforms] = useState(DEFAULT_TRANSFORMS);
+  const [sceneSettings, setSceneSettings] = useState(DEFAULT_SCENE_SETTINGS);
+  const [sceneData, setSceneData] = useState(null);
+  const [sceneJob, setSceneJob] = useState(null);
   const [validationErrors, setValidationErrors] = useState({});
   const [videoError, setVideoError] = useState("");
   const [globalMessage, setGlobalMessage] = useState("");
   const [ffmpegTestMessage, setFfmpegTestMessage] = useState("");
   const [isLoadingMetadata, setIsLoadingMetadata] = useState(false);
   const [activeJob, setActiveJob] = useState(null);
+  const [previewCurrentTime, setPreviewCurrentTime] = useState(0);
+  const [pendingSeekTime, setPendingSeekTime] = useState(0);
+  const [selectedSegmentId, setSelectedSegmentId] = useState(null);
 
   const planSummary = useMemo(
-    () => buildPlanSummary(metadata, form, transforms),
-    [metadata, form, transforms]
+    () => buildPlanSummary(metadata, form, transforms, sceneData || {}),
+    [metadata, form, transforms, sceneData]
   );
+
   const selectedOutputRecord = useMemo(
     () => outputs.find((output) => output.filename === selectedOutput) || null,
     [outputs, selectedOutput]
@@ -296,14 +227,7 @@ function App() {
   }, []);
 
   useEffect(() => {
-    if (!activeJob?.jobId) {
-      return undefined;
-    }
-
-    if (!["queued", "processing"].includes(activeJob.status)) {
-      if (activeJob.status === "completed") {
-        void loadOutputs();
-      }
+    if (!activeJob?.jobId || !["queued", "processing"].includes(activeJob.status)) {
       return undefined;
     }
 
@@ -328,15 +252,37 @@ function App() {
     return () => window.clearInterval(timer);
   }, [activeJob?.jobId, activeJob?.status]);
 
+  useEffect(() => {
+    if (!sceneJob?.jobId || !["queued", "processing"].includes(sceneJob.status)) {
+      return undefined;
+    }
+
+    const timer = window.setInterval(async () => {
+      try {
+        const nextJob = await getSceneJob(sceneJob.jobId);
+        setSceneJob(nextJob);
+        if (nextJob.status === "done" && nextJob.result) {
+          setSceneData(nextJob.result);
+          setGlobalMessage("Scene detection completed successfully.");
+        }
+        if (nextJob.status === "failed") {
+          setGlobalMessage(nextJob.error || "Scene detection failed.");
+        }
+      } catch (error) {
+        setGlobalMessage(error.message);
+      }
+    }, 1000);
+
+    return () => window.clearInterval(timer);
+  }, [sceneJob?.jobId, sceneJob?.status]);
+
   async function loadVideos() {
     try {
       const response = await getVideos();
       setVideos(response.videos);
 
       if (!selectedVideo && response.videos.length) {
-        const firstVideo = response.videos[0].filename;
-        setSelectedVideo(firstVideo);
-        await selectVideo(firstVideo);
+        await selectVideo(response.videos[0].filename);
       }
     } catch (error) {
       setVideoError(error.message);
@@ -368,13 +314,13 @@ function App() {
 
       if (response.lastJobConfig) {
         setForm({
+          cuttingMode: response.lastJobConfig.cuttingMode || "fixed-interval",
           keepDuration: String(response.lastJobConfig.keepDuration ?? 3),
           removeDuration: String(response.lastJobConfig.removeDuration ?? 3),
           patternMode: response.lastJobConfig.patternMode || "keep-first",
           startOffset: String(response.lastJobConfig.startOffset ?? 0),
           maxDuration:
-            response.lastJobConfig.maxDuration === null ||
-            response.lastJobConfig.maxDuration === undefined
+            response.lastJobConfig.maxDuration === null || response.lastJobConfig.maxDuration === undefined
               ? ""
               : String(response.lastJobConfig.maxDuration),
           outputFilename: response.lastJobConfig.outputFilename || "",
@@ -382,7 +328,20 @@ function App() {
           outputMode: response.lastJobConfig.outputMode || "combined",
           format: response.lastJobConfig.format || "mp4",
           qualityPreset: response.lastJobConfig.quality?.preset || response.defaultQualityPreset || "high",
-          customCrf: String(response.lastJobConfig.quality?.crf ?? 18)
+          customCrf: String(response.lastJobConfig.quality?.crf ?? 18),
+          snapToSceneChanges: Boolean(response.lastJobConfig.sceneAwareOptions?.snapToSceneChanges ?? true),
+          snapToleranceSeconds: String(response.lastJobConfig.sceneAwareOptions?.snapToleranceSeconds ?? 1),
+          minimumKeptSegmentDuration: String(
+            response.lastJobConfig.sceneAwareOptions?.minimumKeptSegmentDuration ?? 1
+          ),
+          minimumRemovedSegmentDuration: String(
+            response.lastJobConfig.sceneAwareOptions?.minimumRemovedSegmentDuration ?? 1
+          ),
+          sceneOnlyStrategy: response.lastJobConfig.sceneOnlyOptions?.strategy || "keep-alternate",
+          sceneOnlySeconds: String(response.lastJobConfig.sceneOnlyOptions?.seconds ?? 3),
+          sceneOnlyDurationThreshold: String(
+            response.lastJobConfig.sceneOnlyOptions?.durationThreshold ?? 3
+          )
         });
         setTransforms({
           enabled: Boolean(response.lastJobConfig.transforms?.enabled),
@@ -405,6 +364,7 @@ function App() {
     if (!filename) {
       setSelectedVideo("");
       setMetadata(null);
+      setSceneData(null);
       return;
     }
 
@@ -415,17 +375,33 @@ function App() {
     try {
       const response = await getVideoMetadata(filename);
       setMetadata(response);
+      setPreviewCurrentTime(0);
+      setPendingSeekTime(0);
+      setSelectedSegmentId(null);
       setForm((previous) => ({
         ...previous,
-        outputFilename:
-          previous.outputFilename ||
-          `${filename.replace(/\.[^.]+$/, "")}_processed.mp4`
+        outputFilename: previous.outputFilename || `${filename.replace(/\.[^.]+$/, "")}_processed.mp4`
       }));
+      await loadSceneCache(filename);
     } catch (error) {
       setVideoError(error.message);
       setMetadata(null);
+      setSceneData(null);
     } finally {
       setIsLoadingMetadata(false);
+    }
+  }
+
+  async function loadSceneCache(filename = selectedVideo) {
+    if (!filename) {
+      return;
+    }
+
+    try {
+      const cached = await getSceneCache(filename);
+      setSceneData(cached);
+    } catch (error) {
+      setSceneData(null);
     }
   }
 
@@ -451,6 +427,30 @@ function App() {
     }));
   }
 
+  function handleSceneSettingChange(field, value) {
+    setSceneSettings((previous) => {
+      const next = {
+        ...previous,
+        [field]: value
+      };
+
+      if (field === "sensitivityPreset") {
+        const threshold = applySensitivityPreset(value);
+        if (threshold !== null) {
+          next.threshold = threshold;
+        }
+      }
+
+      return next;
+    });
+  }
+
+  function handleSeekPreview(time) {
+    setPendingSeekTime(time);
+    setPreviewCurrentTime(time);
+    setActiveTab("video");
+  }
+
   async function handleGenerate() {
     const errors = validateForm(form);
     setValidationErrors(errors);
@@ -467,9 +467,16 @@ function App() {
       return;
     }
 
+    if (form.cuttingMode !== "fixed-interval" && !sceneData) {
+      setGlobalMessage("Run Scene Detection first before using scene-aware or scene-only cutting.");
+      setActiveTab("scene");
+      return;
+    }
+
     try {
       const payload = {
         filename: selectedVideo,
+        cuttingMode: form.cuttingMode,
         keepDuration: Number(form.keepDuration),
         removeDuration: Number(form.removeDuration),
         patternMode: form.patternMode,
@@ -483,6 +490,27 @@ function App() {
           preset: form.qualityPreset,
           crf: Number(form.customCrf || 18)
         },
+        sceneAwareOptions: {
+          snapToSceneChanges: form.snapToSceneChanges,
+          snapToleranceSeconds: Number(form.snapToleranceSeconds || 1),
+          minimumKeptSegmentDuration: Number(form.minimumKeptSegmentDuration || 1),
+          minimumRemovedSegmentDuration: Number(form.minimumRemovedSegmentDuration || 1),
+          preferLongerKeptSegments: true,
+          avoidTinySegments: true
+        },
+        sceneOnlyOptions: {
+          strategy: form.sceneOnlyStrategy,
+          seconds: Number(form.sceneOnlySeconds || 3),
+          durationThreshold: Number(form.sceneOnlyDurationThreshold || 3)
+        },
+        sceneDetection: sceneData
+          ? {
+              engine: sceneData.engine,
+              threshold: sceneData.threshold,
+              minSceneLength: sceneData.minSceneLength,
+              sceneChangesCount: sceneData.sceneChanges?.length || 0
+            }
+          : null,
         transforms: {
           enabled: transforms.enabled,
           target: transforms.target,
@@ -508,6 +536,51 @@ function App() {
     }
   }
 
+  async function handleAnalyzeScenes() {
+    if (!selectedVideo) {
+      setGlobalMessage("Please select a video before running scene detection.");
+      return;
+    }
+
+    try {
+      const response = await startSceneAnalysis({
+        filename: selectedVideo,
+        engine: sceneSettings.engine,
+        threshold: Number(sceneSettings.threshold || 10),
+        minSceneLength: Number(sceneSettings.minSceneLength || 1.5),
+        startOffset: Number(sceneSettings.startOffset || 0),
+        maxDuration: sceneSettings.maxDuration === "" ? null : Number(sceneSettings.maxDuration),
+        saveThumbnails: sceneSettings.saveThumbnails
+      });
+      setSceneJob({
+        jobId: response.jobId,
+        status: "queued",
+        stage: "Queued",
+        percent: 0,
+        message: "Scene detection job created."
+      });
+    } catch (error) {
+      setGlobalMessage(error.message);
+    }
+  }
+
+  async function handleSceneAction(action, sceneIndex) {
+    if (!selectedVideo) {
+      return;
+    }
+
+    try {
+      const updated = await updateSceneAction(selectedVideo, {
+        action,
+        sceneIndex
+      });
+      setSceneData(updated);
+      setGlobalMessage("Scene cache updated.");
+    } catch (error) {
+      setGlobalMessage(error.message);
+    }
+  }
+
   async function handleCancel() {
     if (!activeJob?.jobId) {
       return;
@@ -518,6 +591,21 @@ function App() {
       const nextJob = await getJob(activeJob.jobId);
       setActiveJob(nextJob);
       setGlobalMessage("Cancellation requested.");
+    } catch (error) {
+      setGlobalMessage(error.message);
+    }
+  }
+
+  async function handleCancelSceneJob() {
+    if (!sceneJob?.jobId) {
+      return;
+    }
+
+    try {
+      await cancelSceneJob(sceneJob.jobId);
+      const nextJob = await getSceneJob(sceneJob.jobId);
+      setSceneJob(nextJob);
+      setGlobalMessage("Scene detection cancellation requested.");
     } catch (error) {
       setGlobalMessage(error.message);
     }
@@ -584,6 +672,20 @@ function App() {
     }
   }
 
+  async function handleClearSceneCache() {
+    if (!selectedVideo) {
+      return;
+    }
+
+    try {
+      await clearSceneCache(selectedVideo);
+      setSceneData(null);
+      setGlobalMessage("Scene cache cleared.");
+    } catch (error) {
+      setGlobalMessage(error.message);
+    }
+  }
+
   return (
     <Layout tabs={TABS} activeTab={activeTab} onTabChange={setActiveTab}>
       {globalMessage ? <div className="alert info full-width">{globalMessage}</div> : null}
@@ -601,6 +703,9 @@ function App() {
           }}
           isLoadingMetadata={isLoadingMetadata}
           error={videoError}
+          currentTime={previewCurrentTime}
+          seekToTime={pendingSeekTime}
+          onPreviewTimeChange={setPreviewCurrentTime}
         />
       ) : null}
 
@@ -612,6 +717,10 @@ function App() {
           onFieldChange={handleFormChange}
           onApplyPreset={handlePresetApply}
           planSummary={planSummary}
+          selectedSegmentId={selectedSegmentId}
+          onSelectSegment={setSelectedSegmentId}
+          currentPreviewTime={previewCurrentTime}
+          onSeekPreview={handleSeekPreview}
         />
       ) : null}
 
@@ -621,6 +730,36 @@ function App() {
           onChange={handleTransformChange}
           explanation={buildTransformExplanation(transforms)}
           planSummary={planSummary}
+        />
+      ) : null}
+
+      {activeTab === "scene" ? (
+        <SceneDetectionTab
+          selectedVideo={selectedVideo}
+          sceneSettings={sceneSettings}
+          onSceneSettingChange={handleSceneSettingChange}
+          onAnalyze={() => {
+            void handleAnalyzeScenes();
+          }}
+          onCancel={() => {
+            void handleCancelSceneJob();
+          }}
+          onLoadCache={() => {
+            void loadSceneCache();
+          }}
+          onClearCache={() => {
+            void handleClearSceneCache();
+          }}
+          onSceneAction={(action, sceneIndex) => {
+            void handleSceneAction(action, sceneIndex);
+          }}
+          sceneJob={sceneJob}
+          sceneData={sceneData}
+          planSummary={planSummary}
+          selectedSegmentId={selectedSegmentId}
+          onSelectSegment={setSelectedSegmentId}
+          currentPreviewTime={previewCurrentTime}
+          onSeekPreview={handleSeekPreview}
         />
       ) : null}
 
@@ -647,6 +786,11 @@ function App() {
           }}
           activeJob={activeJob}
           selectedVideo={selectedVideo}
+          planSummary={planSummary}
+          currentPreviewTime={previewCurrentTime}
+          onSeekPreview={handleSeekPreview}
+          selectedSegmentId={selectedSegmentId}
+          onSelectSegment={setSelectedSegmentId}
         />
       ) : null}
 

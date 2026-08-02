@@ -6,14 +6,13 @@ const ffprobeStatic = require("ffprobe-static");
 
 const {
   appendLog,
-  buildSegmentPlan,
   ensureDirSync,
   formatSeconds,
   getQualityProfile,
-  hasTransformOperations,
   parseFrameRate,
   removeDirectorySafe
 } = require("./utils");
+const { buildProcessingPlan } = require("./planBuilder");
 
 function isExistingFile(candidatePath) {
   try {
@@ -359,19 +358,30 @@ async function runSegmentMode({
   outputPath,
   metadata,
   payload,
+  sceneData,
   logFilePath
 }) {
   const { ffmpeg } = getBinaryPaths(settings);
   const qualityProfile = getQualityProfile(payload.quality, settings.defaultQualityPreset);
-  const { plan, estimatedOutputDuration } = buildSegmentPlan({
+  const planResult = buildProcessingPlan({
     duration: metadata.duration,
     keepDuration: payload.keepDuration,
     removeDuration: payload.removeDuration,
     patternMode: payload.patternMode,
     startOffset: payload.startOffset,
     maxDuration: payload.maxDuration,
-    transforms: payload.transforms
+    transforms: payload.transforms,
+    cuttingMode: payload.cuttingMode,
+    sceneData,
+    sceneAwareOptions: {
+      enabled: payload.sceneAwareOptions?.snapToSceneChanges,
+      snapToleranceSeconds: payload.sceneAwareOptions?.snapToleranceSeconds,
+      minimumKeptSegmentDuration: payload.sceneAwareOptions?.minimumKeptSegmentDuration
+    },
+    sceneOnlyOptions: payload.sceneOnlyOptions
   });
+  const plan = planResult.keptSegments;
+  const estimatedOutputDuration = planResult.estimatedOutputDuration;
 
   if (!plan.length) {
     throw new Error("The current keep/remove settings would produce an empty output.");
@@ -547,15 +557,14 @@ async function processVideo({
   inputPath,
   outputPath,
   payload,
-  metadata
+  metadata,
+  sceneData = {}
 }) {
   const logFilePath = path.join(settings.logsDir, `job-${job.jobId}.log`);
 
   appendLog(logFilePath, `Starting job for ${path.basename(inputPath)} -> ${path.basename(outputPath)}`);
   jobManager.markProcessing(job.jobId, "Scanning video", 3, "Validating selected video file.");
   jobManager.markProcessing(job.jobId, "Building segment plan", 8, "Preparing FFmpeg processing plan.");
-
-  const shouldUseSegmentMode = true;
 
   const result = await runSegmentMode({
     job,
@@ -565,6 +574,7 @@ async function processVideo({
     outputPath,
     metadata,
     payload,
+    sceneData,
     logFilePath
   });
 
@@ -579,12 +589,11 @@ async function processVideo({
 
   return {
     ...result,
-    modeUsed: shouldUseSegmentMode || hasTransformOperations(payload.transforms) ? "segment-based" : "simple"
+    modeUsed: "segment-based"
   };
 }
 
 module.exports = {
-  buildSegmentPlan,
   processVideo,
   probeVideo,
   testBinaries

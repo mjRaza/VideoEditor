@@ -36,8 +36,23 @@ function VideoSelector({
   onSelectVideo,
   onRefresh,
   isLoadingMetadata,
-  error
+  error,
+  currentTime,
+  seekToTime,
+  onPreviewTimeChange
 }) {
+  const videoRef = useRef(null);
+
+  useEffect(() => {
+    if (!videoRef.current || typeof seekToTime !== "number") {
+      return;
+    }
+
+    if (Math.abs(videoRef.current.currentTime - seekToTime) > 0.2) {
+      videoRef.current.currentTime = seekToTime;
+    }
+  }, [seekToTime, selectedVideo]);
+
   return (
     <section className="panel">
       <div className="panel-header">
@@ -118,14 +133,17 @@ function VideoSelector({
           <h3>Preview Original</h3>
           {selectedVideo ? (
             <video
+              ref={videoRef}
               key={selectedVideo}
               className="video-player"
               controls
               src={`/api/videos/${encodeURIComponent(selectedVideo)}/stream`}
+              onTimeUpdate={(event) => onPreviewTimeChange?.(event.currentTarget.currentTime)}
             />
           ) : (
             <p>The original video preview will appear here.</p>
           )}
+          {selectedVideo ? <p className="muted">Current preview position: {formatDuration(currentTime || 0)}</p> : null}
         </div>
       </div>
     </section>
@@ -133,3 +151,4 @@ function VideoSelector({
 }
 
 export default VideoSelector;
+import { useEffect, useRef } from "react";

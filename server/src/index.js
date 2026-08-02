@@ -8,7 +8,17 @@ const express = require("express");
 const morgan = require("morgan");
 
 const JobManager = require("./jobManager");
-const { processVideo, probeVideo, testBinaries, buildSegmentPlan } = require("./ffmpegService");
+const { processVideo, probeVideo, testBinaries } = require("./ffmpegService");
+const { buildProcessingPlan } = require("./planBuilder");
+const {
+  deleteSceneCache,
+  getCachedSceneResult,
+  getSceneJob,
+  getSceneThumbnailPath,
+  startSceneDetectionJob,
+  cancelSceneJob,
+  updateCachedSceneAction
+} = require("./sceneDetectionService");
 const {
   ensureAppDirectories,
   ensureOutputFilename,
@@ -17,7 +27,6 @@ const {
   normalizeSettings,
   removeDirectorySafe,
   saveSettings,
-  sanitizeFilename,
   toNumber
 } = require("./utils");
 const {
@@ -87,6 +96,27 @@ function getSegmentOutputDirectory(outputFilename) {
   return path.join(getSettings().outputDir, `${path.parse(outputFilename).name}_segments`);
 }
 
+function writeOutputSidecar(settings, payload, result, plan) {
+  const sidecarName = `${path.parse(payload.outputFilename).name}.json`;
+  const sidecarPath = path.join(settings.outputDir, sidecarName);
+  const document = {
+    input: payload.filename,
+    output: result.outputFilename,
+    cuttingMode: payload.cuttingMode,
+    sceneDetection: payload.sceneDetection
+      ? {
+          engine: payload.sceneDetection.engine,
+          threshold: payload.sceneDetection.threshold,
+          minSceneLength: payload.sceneDetection.minSceneLength,
+          sceneChangesCount: payload.sceneDetection.sceneChangesCount
+        }
+      : null,
+    outputMode: payload.outputMode,
+    segments: plan.keptSegments
+  };
+  fs.writeFileSync(sidecarPath, JSON.stringify(document, null, 2), "utf8");
+}
+
 function streamVideoFile(req, res, filePath) {
   if (!fs.existsSync(filePath)) {
     respondWithError(res, 404, "Requested video file was not found.");
@@ -134,6 +164,7 @@ function validateJobPayload(payload) {
   const patternMode = payload.patternMode;
   const format = payload.format || "mp4";
   const outputMode = payload.outputMode || "combined";
+  const cuttingMode = payload.cuttingMode || "fixed-interval";
 
   if (!payload.filename) {
     return { error: "Please select an input video." };
@@ -167,6 +198,10 @@ function validateJobPayload(payload) {
     return { error: "Invalid output mode selected." };
   }
 
+  if (!["fixed-interval", "scene-aware-interval", "scene-only"].includes(cuttingMode)) {
+    return { error: "Invalid cutting mode selected." };
+  }
+
   const safeOutputFilename = ensureOutputFilename(
     payload.outputFilename,
     format,
@@ -184,7 +219,24 @@ function validateJobPayload(payload) {
       outputFilename: safeOutputFilename,
       overwrite: Boolean(payload.overwrite),
       outputMode,
+      cuttingMode,
       format,
+      sceneAwareOptions: {
+        snapToSceneChanges: Boolean(payload.sceneAwareOptions?.snapToSceneChanges),
+        snapToleranceSeconds: toNumber(payload.sceneAwareOptions?.snapToleranceSeconds) ?? 1,
+        minimumKeptSegmentDuration:
+          toNumber(payload.sceneAwareOptions?.minimumKeptSegmentDuration) ?? 1,
+        minimumRemovedSegmentDuration:
+          toNumber(payload.sceneAwareOptions?.minimumRemovedSegmentDuration) ?? 1,
+        preferLongerKeptSegments: Boolean(payload.sceneAwareOptions?.preferLongerKeptSegments),
+        avoidTinySegments: Boolean(payload.sceneAwareOptions?.avoidTinySegments)
+      },
+      sceneOnlyOptions: {
+        strategy: payload.sceneOnlyOptions?.strategy || "keep-alternate",
+        seconds: toNumber(payload.sceneOnlyOptions?.seconds) ?? 3,
+        durationThreshold: toNumber(payload.sceneOnlyOptions?.durationThreshold) ?? 3
+      },
+      sceneDetection: payload.sceneDetection || null,
       quality: {
         preset: payload.quality?.preset || getSettings().defaultQualityPreset,
         crf: toNumber(payload.quality?.crf) ?? 18
@@ -280,14 +332,32 @@ app.post("/api/jobs", async (req, res) => {
       return;
     }
 
-    const previewPlan = buildSegmentPlan({
+    const cachedSceneData = getCachedSceneResult(getSettings(), inputPath, payload.filename);
+    if (payload.cuttingMode !== "fixed-interval" && !cachedSceneData) {
+      respondWithError(
+        res,
+        400,
+        "Scene-aware and scene-only cutting require a cached scene detection result. Run Scene Detection first."
+      );
+      return;
+    }
+
+    const previewPlan = buildProcessingPlan({
       duration: metadata.duration,
       keepDuration: payload.keepDuration,
       removeDuration: payload.removeDuration,
       patternMode: payload.patternMode,
       startOffset: payload.startOffset,
       maxDuration: payload.maxDuration,
-      transforms: payload.transforms
+      transforms: payload.transforms,
+      cuttingMode: payload.cuttingMode,
+      sceneData: cachedSceneData || {},
+      sceneAwareOptions: {
+        enabled: payload.sceneAwareOptions.snapToSceneChanges,
+        snapToleranceSeconds: payload.sceneAwareOptions.snapToleranceSeconds,
+        minimumKeptSegmentDuration: payload.sceneAwareOptions.minimumKeptSegmentDuration
+      },
+      sceneOnlyOptions: payload.sceneOnlyOptions
     });
 
     if (previewPlan.estimatedOutputDuration <= 0) {
@@ -309,13 +379,15 @@ app.post("/api/jobs", async (req, res) => {
       inputPath,
       outputPath,
       payload,
-      metadata
+      metadata,
+      sceneData: cachedSceneData || {}
     })
       .then((result) => {
         if (job.cancelRequested) {
           cleanupJobArtifacts(outputPath, job.jobId, payload.outputFilename);
           return;
         }
+        writeOutputSidecar(getSettings(), payload, result, previewPlan);
         const completionMessage =
           result.outputSegmentsDirName && result.outputFilename
             ? `Video processing completed successfully. Combined output saved and separate kept segments were exported to ${result.outputSegmentsDirName}.`
@@ -336,6 +408,122 @@ app.post("/api/jobs", async (req, res) => {
     res.status(202).json({ jobId: job.jobId });
   } catch (error) {
     respondWithError(res, 500, error.message || "Unable to start video job.");
+  }
+});
+
+app.post("/api/scene-detection/analyze", async (req, res) => {
+  try {
+    const filename = normalizeReferencedFilename(req.body?.filename);
+    const inputPath = getInputVideoPath(getSettings(), filename);
+
+    if (!fs.existsSync(inputPath)) {
+      respondWithError(res, 404, "Selected input video file does not exist.");
+      return;
+    }
+
+    const payload = {
+      filename,
+      engine: req.body?.engine || "ffmpeg-scdet",
+      threshold: toNumber(req.body?.threshold) ?? 10,
+      minSceneLength: toNumber(req.body?.minSceneLength) ?? 1.5,
+      startOffset: toNumber(req.body?.startOffset) ?? 0,
+      maxDuration: toNumber(req.body?.maxDuration),
+      saveThumbnails: Boolean(req.body?.saveThumbnails)
+    };
+
+    const job = await startSceneDetectionJob({
+      settings: getSettings(),
+      inputPath,
+      filename,
+      payload
+    });
+
+    res.status(202).json({ jobId: job.jobId });
+  } catch (error) {
+    respondWithError(res, 400, error.message || "Unable to start scene detection.");
+  }
+});
+
+app.get("/api/scene-detection/:jobId", (req, res) => {
+  const job = getSceneJob(req.params.jobId);
+  if (!job) {
+    respondWithError(res, 404, "Scene detection job not found.");
+    return;
+  }
+
+  res.json(job);
+});
+
+app.post("/api/scene-detection/:jobId/cancel", (req, res) => {
+  const job = cancelSceneJob(req.params.jobId);
+  if (!job) {
+    respondWithError(res, 404, "Scene detection job not found.");
+    return;
+  }
+
+  res.json({ success: true });
+});
+
+app.get("/api/scene-detection/cache/:filename", (req, res) => {
+  try {
+    const filename = normalizeReferencedFilename(req.params.filename);
+    const inputPath = getInputVideoPath(getSettings(), filename);
+    if (!fs.existsSync(inputPath)) {
+      respondWithError(res, 404, "Selected input video file does not exist.");
+      return;
+    }
+
+    const cached = getCachedSceneResult(getSettings(), inputPath, filename);
+    if (!cached) {
+      respondWithError(res, 404, "No valid cached scene result found for this video.");
+      return;
+    }
+
+    res.json(cached);
+  } catch (error) {
+    respondWithError(res, 400, error.message || "Unable to load scene cache.");
+  }
+});
+
+app.post("/api/scene-detection/cache/:filename/action", (req, res) => {
+  try {
+    const filename = normalizeReferencedFilename(req.params.filename);
+    const inputPath = getInputVideoPath(getSettings(), filename);
+    if (!fs.existsSync(inputPath)) {
+      respondWithError(res, 404, "Selected input video file does not exist.");
+      return;
+    }
+
+    const updated = updateCachedSceneAction(getSettings(), inputPath, filename, req.body || {});
+    res.json(updated);
+  } catch (error) {
+    respondWithError(res, 400, error.message || "Unable to update scene cache.");
+  }
+});
+
+app.delete("/api/scene-detection/cache/:filename", (req, res) => {
+  try {
+    const filename = normalizeReferencedFilename(req.params.filename);
+    deleteSceneCache(getSettings(), filename);
+    res.json({ success: true });
+  } catch (error) {
+    respondWithError(res, 400, error.message || "Unable to clear scene cache.");
+  }
+});
+
+app.get("/api/scene-detection/thumbnails/:filename/:thumbName", (req, res) => {
+  try {
+    const filename = normalizeReferencedFilename(req.params.filename);
+    const thumbName = normalizeReferencedFilename(req.params.thumbName);
+    const thumbnailPath = getSceneThumbnailPath(getSettings(), filename, thumbName);
+    if (!fs.existsSync(thumbnailPath)) {
+      respondWithError(res, 404, "Thumbnail not found.");
+      return;
+    }
+
+    res.sendFile(thumbnailPath);
+  } catch (error) {
+    respondWithError(res, 400, error.message || "Unable to serve thumbnail.");
   }
 });
 

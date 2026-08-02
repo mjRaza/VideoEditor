@@ -1,4 +1,5 @@
 import JobProgress from "./JobProgress";
+import TimelineVisualizer from "./TimelineVisualizer";
 
 function PreviewExportTab({
   outputs,
@@ -11,7 +12,12 @@ function PreviewExportTab({
   onDeleteOutput,
   onOpenFolder,
   activeJob,
-  selectedVideo
+  selectedVideo,
+  planSummary,
+  currentPreviewTime,
+  onSeekPreview,
+  selectedSegmentId,
+  onSelectSegment
 }) {
   const busy = activeJob && (activeJob.status === "processing" || activeJob.status === "queued");
 
@@ -40,6 +46,18 @@ function PreviewExportTab({
       </div>
 
       <JobProgress job={activeJob} />
+
+      <TimelineVisualizer
+        duration={planSummary.duration}
+        segments={planSummary.segments}
+        protectedRanges={planSummary.protectedRanges}
+        manualRemoveRanges={planSummary.manualRemoveRanges}
+        sceneChanges={planSummary.sceneChanges}
+        currentTime={currentPreviewTime}
+        onSeek={onSeekPreview}
+        selectedSegmentId={selectedSegmentId}
+        onSelectSegment={onSelectSegment}
+      />
 
       <div className="card-grid">
         <div className="panel inset">

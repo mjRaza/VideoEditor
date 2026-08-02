@@ -84,3 +84,39 @@ export function openOutputFolder() {
     method: "POST"
   });
 }
+
+export function startSceneAnalysis(payload) {
+  return request("/api/scene-detection/analyze", {
+    method: "POST",
+    headers: DEFAULT_HEADERS,
+    body: JSON.stringify(payload)
+  });
+}
+
+export function getSceneJob(jobId) {
+  return request(`/api/scene-detection/${encodeURIComponent(jobId)}`);
+}
+
+export function cancelSceneJob(jobId) {
+  return request(`/api/scene-detection/${encodeURIComponent(jobId)}/cancel`, {
+    method: "POST"
+  });
+}
+
+export function getSceneCache(filename) {
+  return request(`/api/scene-detection/cache/${encodeURIComponent(filename)}`);
+}
+
+export function clearSceneCache(filename) {
+  return request(`/api/scene-detection/cache/${encodeURIComponent(filename)}`, {
+    method: "DELETE"
+  });
+}
+
+export function updateSceneAction(filename, payload) {
+  return request(`/api/scene-detection/cache/${encodeURIComponent(filename)}/action`, {
+    method: "POST",
+    headers: DEFAULT_HEADERS,
+    body: JSON.stringify(payload)
+  });
+}
